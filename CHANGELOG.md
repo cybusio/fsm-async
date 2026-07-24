@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/)
 and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.html).
 
+## [2.4.0] - 23 Jul 2026
+
+### Fixed
+
+- Duplicate event names: when the same `ev` is defined for multiple `from`
+  states (e.g. `disable` valid from both `enabled` and `enabling`), the correct
+  transition is now resolved from the current state at call time. Previously only
+  the last-defined row for an event was kept, so earlier transitions silently did
+  nothing and the machine jumped to the wrong target state (CC-3638). The
+  `2.3.0` call ordering (life-cycle functions first, then the `state` event) is
+  preserved unchanged.
+
 ## [2.3.0] - xx xx 2021
 
 - Change call order between `on<event>` life-cycle functions and 'state' event:

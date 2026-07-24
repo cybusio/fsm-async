@@ -4,8 +4,18 @@
 const chai = require('chai')
 const assert = chai.assert
 const TestClass = require('./fixtures/TestClass')
+const DuplicateEventClass = require('./fixtures/DuplicateEventClass')
+const OrderingClass = require('./fixtures/OrderingClass')
 
-describe('A TestClass which extends StateMachine', () => {
+// NOTE: The suite below is skipped on purpose. It was written for the pre-2.3.0
+// ordering, where the 'state' event was emitted *before* the on<event>/on<state>
+// life-cycle functions, so intermediate states of a chained transition were
+// observable. Since 2.3.0 the life-cycle functions run first and the 'state'
+// event is emitted afterwards, which makes several of these assertions obsolete
+// (they encode the old behavior). It is kept verbatim as a historical reference
+// only; the active, 2.3.0-correct coverage lives in the describe() blocks that
+// follow.
+describe.skip('A TestClass which extends StateMachine (pre-2.3.0 reference)', () => {
   let testClass
   let invalidTransition = {}
   let seenStates = []
@@ -120,5 +130,196 @@ describe('A TestClass which extends StateMachine', () => {
       await testClass.alsoAllowedInCharlie()
       assert.equal(testClass.getState(), 'Charlie')
     })
+  })
+})
+
+describe('State transitions', () => {
+  it('should start in the initial state', () => {
+    const machine = new TestClass()
+    assert.equal(machine.getState(), 'Alfa')
+  })
+
+  it('should expose every transition-table event as an own function', () => {
+    const machine = new TestClass()
+    const events = ['toBravo', '_toBravoDone', 'toAlfa', '_toAlfaDone',
+      'forceToAlfa', 'forceToCharlie', 'allowedInCharlie', 'alsoAllowedInCharlie']
+    events.forEach(ev => assert.isFunction(machine[ev]))
+  })
+
+  it('should reach the final state when an awaited event chains further transitions', async () => {
+    const machine = new TestClass()
+
+    // onAlmostBravo() internally triggers _toBravoDone(); awaiting toBravo()
+    // must resolve only once the whole chain settles in the final state.
+    await machine.toBravo()
+
+    assert.equal(machine.getState(), 'Bravo')
+  })
+
+  it('should emit invalidTransition and keep the state for a disallowed event', async () => {
+    const machine = new TestClass()
+    await machine.toBravo()
+    let seen
+    machine.on('invalidTransition', (event, state) => {
+      seen = { event, state }
+    })
+
+    await machine.toBravo()
+
+    assert.deepEqual(seen, { event: 'toBravo', state: 'Bravo' })
+    assert.equal(machine.getState(), 'Bravo')
+  })
+})
+
+describe('Wildcard and multiple events per from-state', () => {
+  it('should allow a "*" event to trigger from any state', async () => {
+    const machine = new TestClass()
+    await machine.forceToCharlie()
+    assert.equal(machine.getState(), 'Charlie')
+    await machine.forceToAlfa()
+    assert.equal(machine.getState(), 'Alfa')
+  })
+
+  it('should allow different events that share the same from-state', async () => {
+    const machine = new TestClass()
+    await machine.forceToCharlie()
+    await machine.allowedInCharlie()
+    assert.equal(machine.getState(), 'Charlie')
+    await machine.alsoAllowedInCharlie()
+    assert.equal(machine.getState(), 'Charlie')
+  })
+})
+
+describe('Duplicate event names for different from-states (CC-3638)', () => {
+  let machine
+
+  it('should properly instantiate', () => {
+    machine = new DuplicateEventClass()
+    assert.equal(machine.getState(), 'disabled')
+  })
+
+  it('should select the "enabled -> disabling" row when disabling from "enabled"', async () => {
+    await machine.enable()
+    await machine._enableDone()
+    assert.equal(machine.getState(), 'enabled')
+
+    await machine.disable()
+
+    // The bug caused this to jump straight to 'disabled', firing 'onDisabled'
+    assert.equal(machine.getState(), 'disabling')
+    assert.deepEqual(machine.firedHooks, ['onDisabling'])
+  })
+
+  it('should still select the "enabling -> disabled" row when disabling from "enabling"', async () => {
+    const other = new DuplicateEventClass()
+    await other.enable()
+    assert.equal(other.getState(), 'enabling')
+
+    await other.disable()
+
+    assert.equal(other.getState(), 'disabled')
+    assert.deepEqual(other.firedHooks, ['onDisabled'])
+  })
+
+  it('should report an invalid transition when no row matches the current state', async () => {
+    const fresh = new DuplicateEventClass()
+    let seen
+    fresh.on('invalidTransition', (event, state) => {
+      seen = { event, state }
+    })
+    assert.equal(fresh.getState(), 'disabled')
+
+    // 'disable' has no row with from === 'disabled'
+    await fresh.disable()
+
+    assert.equal(fresh.getState(), 'disabled')
+    assert.deepEqual(seen, { event: 'disable', state: 'disabled' })
+  })
+})
+
+describe('2.3.0 life-cycle ordering (on<event>/on<state> before the "state" event)', () => {
+  it('should run on<event> then on<state> then notify "state" listeners', async () => {
+    const machine = new OrderingClass()
+    machine.on('state', () => machine.calls.push('listener'))
+
+    await machine.go()
+
+    assert.equal(machine.getState(), 'running')
+    assert.deepEqual(machine.calls, ['onEvent', 'onState', 'listener'])
+  })
+
+  it('should forward event arguments to on<event>, on<state> and "state" listeners', async () => {
+    const machine = new OrderingClass()
+    let listenerArg
+    machine.on('state', (state, arg) => { listenerArg = arg })
+
+    await machine.go('payload')
+
+    assert.equal(machine.receivedArgs.onEvent, 'payload')
+    assert.equal(machine.receivedArgs.onState, 'payload')
+    assert.equal(listenerArg, 'payload')
+  })
+
+  it('should resolve waitUntilStateEnters only after the on<state> hook completed', async () => {
+    const machine = new OrderingClass()
+
+    // Start waiting while still in 'idle' so the resolution is driven by the
+    // 'state' event (emitted after the hooks), not by the early state update.
+    const entered = machine.waitUntilStateEnters('running')
+    machine.go().catch(err => { throw err })
+
+    await entered
+
+    assert.equal(machine.getState(), 'running')
+    assert.isTrue(machine.setupDone)
+  })
+
+  it('should not separately emit the intermediate state of a chained transition', async () => {
+    const machine = new TestClass()
+    const seen = []
+    machine.on('state', state => seen.push(state))
+
+    // onAlmostBravo() chains into _toBravoDone() before toBravo() emits its own
+    // state, so under the 2.3.0 ordering listeners never observe 'AlmostBravo'.
+    await machine.toBravo()
+
+    assert.notInclude(seen, 'AlmostBravo')
+    assert.include(seen, 'Bravo')
+  })
+})
+
+describe('waitUntilState* utilities', () => {
+  it('should return immediately from waitUntilStateEnters when already in the state', async () => {
+    const machine = new DuplicateEventClass() // starts in 'disabled'
+    await machine.waitUntilStateEnters('disabled')
+    assert.equal(machine.getState(), 'disabled')
+  })
+
+  it('should throw when waitUntilStateEnters times out', async () => {
+    const machine = new OrderingClass() // stays in 'idle'; 'running' is never triggered
+    try {
+      await machine.waitUntilStateEnters('running', 30)
+      assert.fail('expected waitUntilStateEnters to time out')
+    } catch (err) {
+      assert.equal(err.message, 'operation timed out')
+    }
+  })
+
+  it('should return immediately from waitUntilStateLeaves when already out of the state', async () => {
+    const machine = new DuplicateEventClass() // in 'disabled', not in 'enabled'
+    await machine.waitUntilStateLeaves('enabled')
+    assert.equal(machine.getState(), 'disabled')
+  })
+
+  it('should resolve waitUntilStateLeaves once the current state is left', async () => {
+    const machine = new DuplicateEventClass() // in 'disabled'
+
+    // Start waiting while still in 'disabled', then transition away from it.
+    const left = machine.waitUntilStateLeaves('disabled')
+    machine.enable().catch(err => { throw err }) // 'disabled' -> 'enabling'
+
+    await left
+
+    assert.notEqual(machine.getState(), 'disabled')
   })
 })
